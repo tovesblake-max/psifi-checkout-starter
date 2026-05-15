@@ -8,7 +8,7 @@ A working, end-to-end PsiFi (`api.psifi.app`) checkout integration on Next.js 15
 
 ## What this gets you
 
-- Hosted-checkout redirect flow (customer pays on `checkout.psifi.app`, comes back to your confirmation page)
+- **Embedded iframe checkout (default)** — `checkout.psifi.app` loads inside a modal on your site so the customer never visually leaves; falls back to a full-page redirect via a single env flag
 - **Catalog sync** — every SKU in your catalog becomes a PsiFi product so the hosted page shows real line items (not a generic placeholder)
 - **Multi-product line items** — cart items map 1:1 to PsiFi line items
 - **Svix webhook verification** — `transaction.updated` events with HMAC-SHA256 sig check, fail-closed
@@ -66,6 +66,8 @@ Customer pays on PsiFi hosted page
 
 ```
 src/
+├── components/
+│   └── PsifiEmbeddedCheckout.tsx           ← iframe modal + postMessage listener + polling fallback
 ├── lib/
 │   ├── catalog.ts                          ← your product catalog
 │   ├── psifi.ts                            ← gateway client (createCheckoutSession, getCheckoutSession, verifyWebhookSignature, fetchAllProducts, createProduct, updateProduct)
@@ -73,14 +75,15 @@ src/
 ├── app/
 │   ├── page.tsx                            ← landing
 │   ├── checkout/
-│   │   ├── page.tsx                        ← inline checkout form + bump-offer toggle (demonstrates multi-line cart)
-│   │   └── callback/page.tsx               ← post-redirect confirmation, polls /api/checkout/result
+│   │   ├── page.tsx                        ← checkout form + bump-offer toggle + embedded-modal launcher
+│   │   └── callback/page.tsx               ← post-payment confirmation, polls /api/checkout/result
+│   ├── embedded-bridge/page.tsx            ← PsiFi's redirect_url target in embedded mode, postMessage-signals parent
 │   └── api/
 │       ├── admin/
 │       │   └── psifi-sync/route.ts         ← manual catalog sync trigger (Bearer DEMO_ADMIN_TOKEN)
 │       ├── checkout/
-│       │   ├── psifi-session/route.ts      ← creates the session (idempotency-keyed)
-│       │   └── result/route.ts             ← wraps GET /checkout-sessions/:id for the callback poll
+│       │   ├── psifi-session/route.ts      ← creates the session (idempotency-keyed, embedded-aware)
+│       │   └── result/route.ts             ← wraps GET /checkout-sessions/:id for the iframe + callback polls
 │       ├── psifi/notify/route.ts           ← Svix-verified webhook handler, after() side effects
 │       └── cron/
 │           ├── psifi-reconcile/route.ts    ← 5-min sweep (skeleton — add your DB logic)
@@ -179,6 +182,61 @@ End-to-end real-money test (there is no sandbox mode):
 5. Confirm the redirect back to your `/checkout/callback`
 6. Watch the Vercel function logs for `[psifi/notify] verified` — the webhook arrived
 7. The order amount appears in your PsiFi portal balance
+
+---
+
+## Embedded checkout (iframe mode)
+
+Default mode. PsiFi's hosted checkout loads inside a modal on your site so the customer never visually leaves. Disable by setting `NEXT_PUBLIC_PSIFI_EMBEDDED=false` (falls back to a full-page redirect).
+
+### How it works
+
+```
+1. Customer submits the checkout form
+2. /api/checkout/psifi-session creates a session with redirect_url
+   pointed at /embedded-bridge (instead of /checkout/callback)
+3. Server returns { url: "checkout.psifi.app/?sessionId=…" }
+4. Client mounts <PsifiEmbeddedCheckout> — opens the URL in a modal iframe
+5. Customer pays inside the iframe (Apple Pay / Google Pay / card / crypto)
+6. PsiFi redirects the IFRAME to /embedded-bridge?session_id=…
+7. /embedded-bridge runs window.parent.postMessage({type:"psifi-checkout-complete", …})
+8. <PsifiEmbeddedCheckout> receives, dismisses the modal, navigates parent to /checkout/callback
+```
+
+### Why three completion-detection channels
+
+The component layers redundant signals for reliability:
+
+1. **postMessage from /embedded-bridge** — fastest path. Works in all modern browsers.
+2. **Polling /api/checkout/result every 2s** — catches Safari ITP postMessage drops, customer-closes-iframe, network blips, any case where channel #1 misses.
+3. **Iframe onload + same-origin URL inspection** — when PsiFi redirects to /embedded-bridge, the iframe is now same-origin; `contentWindow.location.href` becomes readable. Belt-and-braces in case both #1 and #2 fail.
+
+If any channel reports completion, the modal dismisses and the parent navigates to the canonical callback. Idempotent — multiple signals won't fire navigation multiple times (guarded by a `completedRef`).
+
+### Iframe permissions
+
+```html
+<iframe
+  src="https://checkout.psifi.app/?sessionId=…"
+  allow="payment; publickey-credentials-get; clipboard-write"
+/>
+```
+
+- `allow="payment"` is **required** for Apple Pay / Google Pay sheets to render inside the iframe. Without it the wallet button is greyed out.
+- No `sandbox` attribute — sandboxing strips capabilities (forms, scripts, same-origin) that wallet payments require.
+
+### PsiFi-side requirements
+
+PsiFi's `checkout.psifi.app` sends **no X-Frame-Options header** and **no `Content-Security-Policy: frame-ancestors`** at time of writing — meaning the page can be iframed from any origin without coordination. No infra change needed on PsiFi's side.
+
+### If you need to disable embedded mode
+
+Two paths:
+
+- **Env flag**: set `NEXT_PUBLIC_PSIFI_EMBEDDED=false` in your Vercel env. Falls back to the classic full-page redirect.
+- **Per-session**: pass `embedded: false` in the body to `/api/checkout/psifi-session`. The route honors it.
+
+The redirect-mode code path is preserved end-to-end and still works.
 
 ---
 

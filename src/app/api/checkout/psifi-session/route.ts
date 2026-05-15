@@ -32,6 +32,12 @@ const schema = z.object({
     country: z.string().default("US"),
   }),
   idempotencyKey: z.string().regex(/^[a-fA-F0-9-]{16,64}$/),
+  /**
+   * When true, point PsiFi's `redirect_url` at our /embedded-bridge
+   * page so the iframe completion handshake works. When false / omitted,
+   * use the classic /checkout/callback redirect.
+   */
+  embedded: z.boolean().optional(),
 });
 
 function generateOrderNumber(): string {
@@ -50,7 +56,7 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
-    const { items, customer } = parsed.data;
+    const { items, customer, embedded } = parsed.data;
 
     // Server-authoritative pricing: recompute from canonical product
     // catalog in production. Demo trusts the client price since the
@@ -105,7 +111,16 @@ export async function POST(request: Request) {
         name: `${customer.firstName} ${customer.lastName}`.trim(),
         phone: customer.phone,
       },
-      redirectUrl: `${siteUrl}/checkout/callback?order_number=${orderNumber}&method=psifi`,
+      // In embedded mode, PsiFi redirects the IFRAME (not the parent
+      // window) at completion. Point it at our /embedded-bridge page
+      // which posts a completion message to the parent so the
+      // PsifiEmbeddedCheckout modal can close + navigate the real
+      // parent page to /checkout/callback. PsiFi appends `session_id`
+      // to redirect_url itself on completion; we add order_number
+      // ourselves. In classic mode, redirect the parent directly.
+      redirectUrl: embedded
+        ? `${siteUrl}/embedded-bridge?order_number=${orderNumber}`
+        : `${siteUrl}/checkout/callback?order_number=${orderNumber}&method=psifi`,
       webhookUrl: explicitWebhookUrl || undefined,
       // Customer sees the exact sticker price; processing fees are
       // absorbed from merchant proceeds. Cardpay/Banxa/Simplex honor

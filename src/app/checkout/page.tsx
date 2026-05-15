@@ -3,6 +3,14 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { CATALOG, findItem } from "@/lib/catalog";
+import PsifiEmbeddedCheckout from "@/components/PsifiEmbeddedCheckout";
+
+// Default to embedded-iframe mode so customers never visually leave
+// the site. Set NEXT_PUBLIC_PSIFI_EMBEDDED=false to fall back to the
+// classic full-page redirect (useful if you want to A/B compare or
+// disable embedded mode on a specific deploy).
+const USE_EMBEDDED =
+  (process.env.NEXT_PUBLIC_PSIFI_EMBEDDED ?? "true").trim().toLowerCase() !== "false";
 
 // Demo cart: a single mandatory item + an optional add-on. Demonstrates
 // multi-product PsiFi line items — both items show up on the hosted
@@ -26,6 +34,8 @@ export default function CheckoutPage() {
   const [addonChecked, setAddonChecked] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Embedded-checkout state. When set, renders the iframe modal.
+  const [embedded, setEmbedded] = useState<{ url: string; sessionId: string; orderNumber: string } | null>(null);
 
   const idempotencyKey = useMemo(() => {
     if (typeof crypto === "undefined" || !crypto.randomUUID) return undefined;
@@ -86,6 +96,10 @@ export default function CheckoutPage() {
           customer: { firstName, lastName, email, phone },
           shippingAddress: { address1, city, state, zip, country: "US" },
           idempotencyKey,
+          // Tells the route to point PsiFi's redirect_url at our
+          // /embedded-bridge page (so the iframe completion handshake
+          // works) instead of /checkout/callback directly.
+          embedded: USE_EMBEDDED,
         }),
       });
       const data = await res.json();
@@ -96,6 +110,18 @@ export default function CheckoutPage() {
         return;
       }
       if (data.status === "redirect" && data.url) {
+        if (USE_EMBEDDED) {
+          // Open in iframe modal — customer stays on this page.
+          setEmbedded({
+            url: data.url,
+            sessionId: data.sessionId,
+            orderNumber: data.orderNumber,
+          });
+          setSubmitting(false);
+          return;
+        }
+        // Classic full-page redirect — falls back to this if embedded
+        // mode is disabled via NEXT_PUBLIC_PSIFI_EMBEDDED=false.
         window.location.href = data.url;
         return;
       }
@@ -279,6 +305,15 @@ export default function CheckoutPage() {
           </p>
         </form>
       </div>
+
+      {embedded && (
+        <PsifiEmbeddedCheckout
+          url={embedded.url}
+          sessionId={embedded.sessionId}
+          orderNumber={embedded.orderNumber}
+          onCancel={() => setEmbedded(null)}
+        />
+      )}
     </main>
   );
 }
